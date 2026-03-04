@@ -1,5 +1,5 @@
 use crate::config::ServiceConfig;
-use actix_web::{App, HttpServer, web::Data};
+use actix_web::{App, HttpServer, web, web};
 use figment::error::Kind::MissingField;
 use std::io::Result;
 
@@ -26,12 +26,13 @@ async fn main() -> Result<()> {
         }
     };
 
-    let app_state = Data::new(config);
+    let app_state = web::Data::new(config);
 
     HttpServer::new(move || {
         App::new()
             .app_data(app_state.clone())
             .service(request_handler::handle_request)
+            .default_service(web::route().to(|| async { HttpResponse::Ok().finish() }))
     })
     .bind("0.0.0.0:8080")
     .expect("Already in use")
