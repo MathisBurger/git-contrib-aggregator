@@ -1,5 +1,5 @@
 use crate::config::ServiceConfig;
-use actix_web::{App, HttpServer, web, web};
+use actix_web::{App, HttpServer, web, HttpResponse};
 use figment::error::Kind::MissingField;
 use std::io::Result;
 
