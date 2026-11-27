@@ -1,7 +1,7 @@
-use reqwest::Client;
-use serde::Deserialize;
+use reqwest::{Client, RequestBuilder};
+use serde::{Deserialize, de::DeserializeOwned};
 
-use crate::generic::get_date_range;
+use chrono::{Duration, Utc};
 use crate::{
     config::GitlabPat,
     data_model::{ContributionsResponse, SourceTypeTotals},
@@ -26,22 +26,51 @@ struct Event {
     push_data: Option<PushData>,
 }
 
+/// Sends a request to GitLab and parses the JSON body. On failure, logs the
+/// URL, HTTP status and raw response body so the cause is visible.
+async fn send_and_parse<T: DeserializeOwned>(request: RequestBuilder, what: &str) -> T {
+    let resp = request
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("Cannot send {what} request to GitLab: {e}"));
+
+    let status = resp.status();
+    let url = resp.url().clone();
+    let body = resp
+        .text()
+        .await
+        .unwrap_or_else(|e| panic!("Cannot read {what} response body from GitLab ({url}): {e}"));
+
+    match serde_json::from_str::<T>(&body) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            eprintln!("GitLab {what} request failed to parse");
+            eprintln!("  URL:    {url}");
+            eprintln!("  Status: {status}");
+            eprintln!("  Error:  {e}");
+            eprintln!("  Body:   {body}");
+            panic!("Cannot parse {what} response from GitLab (status {status}): {e}");
+        }
+    }
+}
+
 /// Helper function to fetch paginated events from GitLab
-async fn fetch_paginated_events(client: &Client, url: String, token: &str) -> Vec<Event> {
+async fn fetch_paginated_events(
+    client: &Client,
+    url: String,
+    query: &[(&str, String)],
+    token: &str,
+) -> Vec<Event> {
     let mut results = Vec::new();
     let mut page = 1;
 
     loop {
-        let paged_url = format!("{}&page={}", url, page);
-        let resp = client
-            .get(&paged_url)
-            .header("PRIVATE-TOKEN", token)
-            .send()
-            .await
-            .expect("Cannot send request to GitLab")
-            .json::<Vec<Event>>()
-            .await
-            .expect("Cannot parse response from GitLab");
+        let request = client
+            .get(&url)
+            .query(query)
+            .query(&[("page", page)])
+            .header("PRIVATE-TOKEN", token);
+        let resp: Vec<Event> = send_and_parse(request, "events").await;
 
         if resp.is_empty() {
             break;
@@ -56,25 +85,26 @@ async fn fetch_paginated_events(client: &Client, url: String, token: &str) -> Ve
 
 pub async fn fetch_gitlab_contributions(pat: &GitlabPat, response: &mut ContributionsResponse) {
     let client = Client::new();
-    let (from, to) = get_date_range();
+    // GitLab's events API only accepts dates (YYYY-MM-DD) for `after`/`before`,
+    // and both bounds are exclusive.
+    let today = Utc::now().date_naive();
+    let from = (today - Duration::days(366)).format("%Y-%m-%d").to_string();
+    let to = (today + Duration::days(1)).format("%Y-%m-%d").to_string();
 
-    let user: User = client
+    let request = client
         .get(format!("{}/user", pat.uri))
-        .header("PRIVATE-TOKEN", &pat.token)
-        .send()
-        .await
-        .expect("Cannot fetch GitLab user")
-        .json()
-        .await
-        .expect("Cannot parse response from GitLab");
+        .header("PRIVATE-TOKEN", &pat.token);
+    let user: User = send_and_parse(request, "user").await;
 
     println!("Fetching contributions for user: {}", user.username);
 
-    let url = format!(
-        "{}/users/{}/events?after={}&before={}&per_page=100",
-        pat.uri, user.id, from, to
-    );
-    let events = fetch_paginated_events(&client, url, &pat.token).await;
+    let url = format!("{}/users/{}/events", pat.uri, user.id);
+    let query = [
+        ("after", from),
+        ("before", to),
+        ("per_page", "100".to_string()),
+    ];
+    let events = fetch_paginated_events(&client, url, &query, &pat.token).await;
 
     let mut total_commits = 0;
     let mut total_issues = 0;
